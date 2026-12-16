@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -106,26 +105,24 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	enr := newEnricher(r, appID, s.geo)
 	msgs := make([]*pubsub.Message, 0, n)
+	var rejects []eventReject
 
+	// One bad event must not cost the batch: clients drop a batch they get a
+	// non-2xx for, so every good event riding with it would be lost.
 	for i, raw := range batch.Batch {
-		if err := s.validator.Validate(raw); err != nil {
-			writeErr(w, http.StatusBadRequest, "schema_violation", fmt.Sprintf("event[%d]: %s", i, err), reqID)
-			return
-		}
-		var ev Event
-		if err := json.Unmarshal(raw, &ev); err != nil {
-			writeErr(w, http.StatusBadRequest, "schema_violation", fmt.Sprintf("event[%d]: decode failed", i), reqID)
-			return
-		}
-		propsRaw := extractField(raw, "properties")
-		if hit := scanPII(propsRaw); hit != "" {
-			s.log.Warn("pii rejected", "event_index", i, "path", hit, "request_id", reqID, "app_id", appID)
-			piiRejectedTotal.Inc()
-			writeErr(w, http.StatusBadRequest, "pii_violation", fmt.Sprintf("event[%d]: pii match at %s", i, hit), reqID)
-			return
+		ev, reason := s.screenEvent(raw)
+		if reason != "" {
+			// Index and reason only: the event itself may carry PII.
+			s.log.Warn("event rejected", "event_index", i, "reason", reason, "request_id", reqID, "app_id", appID)
+			eventsRejectedTotal.WithLabelValues(reason).Inc()
+			if reason == rejectPII {
+				piiRejectedTotal.Inc()
+			}
+			rejects = append(rejects, eventReject{Index: i, Reason: reason})
+			continue
 		}
 
-		pb := buildProto(&ev, enr, s.log)
+		pb := buildProto(ev, enr, s.log)
 		data, err := proto.Marshal(pb)
 		if err != nil {
 			s.log.Error("proto marshal", "err", err, "request_id", reqID)
@@ -144,21 +141,29 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	if err := s.publishAll(ctx, msgs); err != nil {
-		s.log.Error("publish failed", "err", err, "request_id", reqID)
-		captureErr(ctx, err)
-		eventsPublishedTotal.WithLabelValues("error").Inc()
-		writeErr(w, http.StatusServiceUnavailable, "publisher_saturated", "publisher buffer unavailable", reqID)
-		return
+	// An all-bad batch has nothing to publish; it still answers 202 (the
+	// request was well-formed) so the client does not retry a batch that can
+	// never pass.
+	if len(msgs) > 0 {
+		if err := s.publishAll(ctx, msgs); err != nil {
+			s.log.Error("publish failed", "err", err, "request_id", reqID)
+			captureErr(ctx, err)
+			eventsPublishedTotal.WithLabelValues("error").Inc()
+			writeErr(w, http.StatusServiceUnavailable, "publisher_saturated", "publisher buffer unavailable", reqID)
+			return
+		}
 	}
 
-	eventsReceivedTotal.Add(float64(n))
-	eventsPublishedTotal.WithLabelValues("ok").Add(float64(n))
+	accepted := len(msgs)
+	eventsReceivedTotal.Add(float64(accepted))
+	eventsPublishedTotal.WithLabelValues("ok").Add(float64(accepted))
 
-	respBody, _ := json.Marshal(struct {
-		Accepted  int    `json:"accepted"`
-		RequestID string `json:"request_id"`
-	}{Accepted: n, RequestID: reqID})
+	respBody, _ := json.Marshal(eventsResponse{
+		Accepted:  accepted,
+		Rejected:  len(rejects),
+		Errors:    rejects,
+		RequestID: reqID,
+	})
 
 	if idemKey != "" {
 		if err := s.idem.Set(ctx, appID, idemKey, respBody); err != nil {
@@ -169,6 +174,40 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write(respBody)
+}
+
+// Reasons an event is dropped. Fixed strings, safe to return to the client.
+const (
+	rejectSchema = "schema_violation"
+	rejectPII    = "pii_violation"
+)
+
+type eventReject struct {
+	Index  int    `json:"index"`
+	Reason string `json:"reason"`
+}
+
+type eventsResponse struct {
+	Accepted  int           `json:"accepted"`
+	Rejected  int           `json:"rejected"`
+	Errors    []eventReject `json:"errors,omitempty"`
+	RequestID string        `json:"request_id"`
+}
+
+// screenEvent validates one event (JSON Schema, then the PII scan of
+// `properties`). It returns the decoded event, or a reject reason.
+func (s *Server) screenEvent(raw json.RawMessage) (*Event, string) {
+	if err := s.validator.Validate(raw); err != nil {
+		return nil, rejectSchema
+	}
+	var ev Event
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return nil, rejectSchema
+	}
+	if hit := scanPII(extractField(raw, "properties")); hit != "" {
+		return nil, rejectPII
+	}
+	return &ev, ""
 }
 
 // publishAll publishes msgs and waits for every result, returning the first error.

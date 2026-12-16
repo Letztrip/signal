@@ -64,8 +64,15 @@ var (
 	piiRejectedTotal = prometheus.NewCounter(
 		prometheus.CounterOpts{
 			Name: "signal_pii_rejected_total",
-			Help: "Event batches rejected because a property matched the PII scanner.",
+			Help: "Events dropped because a property matched the PII scanner.",
 		},
+	)
+	eventsRejectedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "signal_events_rejected_total",
+			Help: "Individual events dropped from an otherwise accepted batch.",
+		},
+		[]string{"reason"}, // schema_violation|pii_violation
 	)
 	buildInfo = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -83,6 +90,7 @@ func init() {
 		eventsReceivedTotal,
 		eventsPublishedTotal,
 		piiRejectedTotal,
+		eventsRejectedTotal,
 		buildInfo,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
