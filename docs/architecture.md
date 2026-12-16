@@ -102,10 +102,10 @@ For `POST /v1/events`:
    - Check `Idempotency-Key` against Redis. Hit → return cached 202 body, set `X-Idempotent-Replay: 1`.
    - Read body bounded by `http.MaxBytesReader` (1 MB). Oversize → 413 `batch_too_large`.
    - JSON-decode envelope. Bad JSON → 400 `invalid_json`. Batch size 0 or >100 → 400 `invalid_batch_size`.
-   - **For each event**: validate against embedded JSON Schema (400 `schema_violation`), then recursive PII scan over `properties` (400 `pii_violation`), then `buildProto` to flatten into `eventpb.AnalyticsEvent`. `client_ts` and `server_ts` are RFC3339 strings; `properties` and `context` are JSON-stringified server-side.
+   - **For each event**: validate against embedded JSON Schema (`schema_violation`), then recursive PII scan over `properties` (`pii_violation`), then `buildProto`. A failing event is dropped on its own (index + reason reported, never the payload); the rest of the batch still publishes to flatten into `eventpb.AnalyticsEvent`. `client_ts` and `server_ts` are RFC3339 strings; `properties` and `context` are JSON-stringified server-side.
    - Publish each event via `pubsub.Topic.Publish` with `OrderingKey = anonymous_id` and attributes `event_name`, `app_id`, `platform`. Failed publish → 503 `publisher_saturated`.
    - Cache the 202 body into Redis under the idempotency key.
-   - Respond `202 {"accepted": N, "request_id": "..."}`.
+   - Respond `202 {"accepted": N, "rejected": M, "errors": [{"index": i, "reason": "schema_violation|pii_violation"}], "request_id": "..."}` (`errors` omitted when M is 0; an all-bad batch is 202 with `accepted: 0`).
 
 The handler returns 202 **once events are accepted into the Pub/Sub
 publisher's buffer**. It does *not* wait for broker ack — the publish
@@ -174,8 +174,7 @@ repeats within 24h replay the cached response with status 202).
 | 202 | — | Accepted into publisher buffer. |
 | 400 | `invalid_json` | Body not parseable. |
 | 400 | `invalid_batch_size` | 0 or >100 events. |
-| 400 | `schema_violation` | An event failed JSON Schema. |
-| 400 | `pii_violation` | A property value matched a PII regex. |
+| 202 | `schema_violation` / `pii_violation` | Reported per event in `errors[]`; that event is dropped, the batch is not. |
 | 401 | `invalid_write_key` | Bad or missing `X-Write-Key`. |
 | 413 | `batch_too_large` | Body exceeded 1 MB. |
 | 503 | `publisher_saturated` | Pub/Sub flow control blocked. |
