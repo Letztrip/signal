@@ -147,8 +147,7 @@ Optional: `Idempotency-Key` (UUID; repeats within 24h replay the cached
 | 202    | —                     | Accepted into publisher buffer.        |
 | 400    | `invalid_json`        | Body not parseable.                    |
 | 400    | `invalid_batch_size`  | 0 or >100 events.                      |
-| 400    | `schema_violation`    | An event failed JSON Schema.           |
-| 400    | `pii_violation`       | A property value matched a PII regex.  |
+| 202    | `schema_violation` / `pii_violation` | Per event, in `errors[]`: that event is dropped, the rest of the batch is kept. |
 | 401    | `invalid_write_key`   | Bad or missing `X-Write-Key`.          |
 | 413    | `batch_too_large`     | Body exceeded 1 MB.                    |
 | 503    | `publisher_saturated` | Pub/Sub flow control blocked.          |
@@ -313,7 +312,7 @@ SSNs in `properties`).
 > pincodes are 6 digits and won't match the phone regex (10–15), but
 > storing only the area prefix is the privacy-conscious convention.
 > Don't put email or full phone in `properties` — the PII scanner
-> rejects the whole batch.
+> drops that event (reported in the 202 response's `errors[]`); the rest of the batch is kept.
 
 ### 11.4 `identify` (login, with traits)
 
